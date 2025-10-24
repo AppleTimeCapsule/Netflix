@@ -1,0 +1,150 @@
+#!/bin/bash
+# 一键部署 DNS+SNIproxy 解锁 Netflix + iptables 优化 + vmess 兼容
+# VPS A (CentOS 7)
+# 注意：以 root 运行
+
+set -e
+
+# ==============================
+# 配置参数
+# ==============================
+B_IP="67.209.181.120"   # VPS B 公网 IP
+UPSTREAM_DNS="1.1.1.1"  # 上游 DNS
+NETFLIX_DOMAINS=(
+  "netflix.com"
+  "www.netflix.com"
+  "api-global.netflix.com"
+  "assets.nflxext.com"
+  "manifest.netflix.net"
+  "nflxvideo.net"
+  "nflximg.net"
+  "nflxso.net"
+  "nflxext.com"
+)
+
+# ==============================
+# 安装依赖
+# ==============================
+yum -y install epel-release
+yum -y install dnsmasq git gcc make openssl-devel pcre-devel libev-devel wget
+
+# ==============================
+# 配置 dnsmasq
+# ==============================
+cat > /etc/dnsmasq.conf <<EOF
+listen-address=0.0.0.0
+bind-interfaces
+no-resolv
+server=${UPSTREAM_DNS}
+resolv-file=/etc/resolv.conf
+conf-dir=/etc/dnsmasq.d
+log-queries
+log-facility=/var/log/dnsmasq.log
+EOF
+
+mkdir -p /etc/dnsmasq.d
+cat > /etc/dnsmasq.d/netflix.conf <<EOF
+# Netflix domains -> 本机
+EOF
+for d in "${NETFLIX_DOMAINS[@]}"; do
+  echo "address=/${d}/127.0.0.1" >> /etc/dnsmasq.d/netflix.conf
+done
+
+systemctl enable dnsmasq
+systemctl restart dnsmasq
+
+# ==============================
+# 安装 sniproxy
+# ==============================
+cd /usr/local/src
+rm -rf sniproxy
+git clone https://github.com/dlundquist/sniproxy.git
+cd sniproxy
+autoreconf -i || true
+./configure --prefix=/usr/local || true
+make || true
+make install || true
+
+cat > /etc/sniproxy.conf <<'EOF'
+user nobody
+pidfile /var/run/sniproxy.pid
+error_log {
+    syslog daemon notice
+}
+listener 0.0.0.0:443 {
+    proto tls
+}
+listener 0.0.0.0:80 {
+    proto http
+}
+table {
+    .* 443
+}
+EOF
+
+cat > /etc/systemd/system/sniproxy.service <<'EOF'
+[Unit]
+Description=sni proxy
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/sniproxy -c /etc/sniproxy.conf
+Restart=on-failure
+User=root
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable sniproxy
+systemctl restart sniproxy
+
+# ==============================
+# 优化 iptables
+# ==============================
+iptables -D INPUT -p udp --dport 53 -j DROP 2>/dev/null || true
+iptables -D INPUT -p tcp --dport 53 -j DROP 2>/dev/null || true
+iptables -D INPUT -p tcp --dport 80 -j DROP 2>/dev/null || true
+iptables -D INPUT -p tcp --dport 443 -j DROP 2>/dev/null || true
+
+iptables -I INPUT -p udp --dport 53 -j DROP
+iptables -I INPUT -p tcp --dport 53 -j DROP
+iptables -I INPUT -p tcp --dport 80 -j DROP
+
+iptables -I INPUT -s ${B_IP} -p udp --dport 53 -j ACCEPT
+iptables -I INPUT -s ${B_IP} -p tcp --dport 53 -j ACCEPT
+iptables -I INPUT -s ${B_IP} -p tcp --dport 80 -j ACCEPT
+
+iptables -I INPUT -p tcp --dport 443 -j ACCEPT
+
+iptables -I INPUT -s 127.0.0.1 -p udp --dport 53 -j ACCEPT
+iptables -I INPUT -s 127.0.0.1 -p tcp --dport 53 -j ACCEPT
+iptables -I INPUT -s 127.0.0.1 -p tcp --dport 80 -j ACCEPT
+iptables -I INPUT -s 127.0.0.1 -p tcp --dport 443 -j ACCEPT
+
+service iptables save >/dev/null 2>&1 || iptables-save > /etc/sysconfig/iptables
+
+# ==============================
+# 守护脚本 + cron
+# ==============================
+cat > /usr/local/bin/check_sniproxy_services.sh <<'EOF'
+#!/bin/bash
+if ! systemctl is-active --quiet sniproxy; then
+  systemctl restart sniproxy
+fi
+if ! systemctl is-active --quiet dnsmasq; then
+  systemctl restart dnsmasq
+fi
+EOF
+chmod +x /usr/local/bin/check_sniproxy_services.sh
+
+crontab -l 2>/dev/null | grep -v check_sniproxy_services.sh >/tmp/crontab.$$ || true
+echo "*/5 * * * * /usr/local/bin/check_sniproxy_services.sh >/dev/null 2>&1" >> /tmp/crontab.$$
+crontab /tmp/crontab.$$
+rm -f /tmp/crontab.$$
+
+echo "[INFO] 安装完成"
+echo "B IP 允许访问 53/80: ${B_IP}"
+echo "443 端口放行给所有（vmess 可用）"
